@@ -1,10 +1,15 @@
 package com.ipwho.sdk
 
 import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.http.HttpClient
+import java.net.http.HttpTimeoutException
 import java.time.Duration
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -30,6 +35,9 @@ class IpWhoClientTest {
     private val requests = mutableListOf<Recorded>()
     private var status = 200
     private var body = ""
+    private var contentType = "application/json"
+    private var bodyDelayMillis = 0L
+    private val received = CompletableDeferred<Unit>()
 
     @BeforeTest
     fun start() {
@@ -44,9 +52,16 @@ class IpWhoClientTest {
                 )
             )
             val bytes = body.toByteArray()
-            exchange.responseHeaders.set("Content-Type", "application/json")
+            received.complete(Unit)
+            exchange.responseHeaders.set("Content-Type", contentType)
             exchange.sendResponseHeaders(status, bytes.size.toLong())
-            exchange.responseBody.use { it.write(bytes) }
+            try {
+                if (bodyDelayMillis > 0) Thread.sleep(bodyDelayMillis)
+                exchange.responseBody.use { it.write(bytes) }
+            } catch (_: IOException) {
+                // The timeout and cancellation cases close the exchange before the body is sent.
+                exchange.close()
+            }
         }
         server.start()
         url = "http://127.0.0.1:${server.address.port}"
@@ -63,7 +78,8 @@ class IpWhoClientTest {
         Duration.ofSeconds(5)
     )
 
-    private fun reply(status: Int, body: String) {
+    private fun reply(status: Int, body: String, contentType: String = "application/json") {
+        this.contentType = contentType
         this.status = status
         this.body = body
     }
@@ -81,7 +97,7 @@ class IpWhoClientTest {
         assertEquals(3, requests.size)
         for (request in requests) {
             assertEquals("Bearer $KEY", request.authorization)
-            assertEquals("ipwho-kotlin-sdk/1.0.0", request.userAgent)
+            assertEquals("ipwho-kotlin-sdk/2.0.0", request.userAgent)
             assertFalse(KEY in request.target, request.target)
             assertFalse("apikey" in request.target.lowercase(), request.target)
         }
@@ -141,7 +157,7 @@ class IpWhoClientTest {
 
     @Test
     fun `csv format returns the raw text`() = runBlocking<Unit> {
-        reply(200, "ip,8.8.8.8")
+        reply(200, "ip,8.8.8.8", "text/csv")
         assertEquals("ip,8.8.8.8", client.lookup("8.8.8.8", format = "csv").data?.ip)
         assertEquals("/ip/8.8.8.8?format=csv", requests[0].target)
     }
@@ -186,5 +202,101 @@ class IpWhoClientTest {
         val error = assertFailsWith<IllegalArgumentException> { IpWhoClient("sk.secret_part\nmore") }
         assertFalse("secret_part" in error.message.orEmpty())
         assertFailsWith<IllegalArgumentException> { IpWhoClient("  \n") }
+    }
+
+    @Test
+    fun `gateway preserves escaped path and routing query`() = runBlocking<Unit> {
+        val gateway = clientFor(KEY, "$url/proxy%2Fedge/v1/?tenant=ab%2Fcd&route=blue&route=green")
+        gateway.lookup("2001:db8::1", fields = "geoLocation,timezone")
+        gateway.me()
+        reply(200, fixture("bulk"))
+        gateway.bulk(listOf("2001:db8::1", "8.8.8.8", "8.8.8.8"))
+        val prefix = "/proxy%2Fedge/v1"
+        val route = "tenant=ab%2Fcd&route=blue&route=green"
+        assertEquals(listOf(
+            "$prefix/ip/2001%3Adb8%3A%3A1?$route&get=geoLocation%2Ctimezone",
+            "$prefix/me?$route",
+            "$prefix/bulk/2001%3Adb8%3A%3A1,8.8.8.8,8.8.8.8?$route"
+        ), requests.map { it.target })
+        assertTrue(requests.all { it.authorization == "Bearer $KEY" })
+    }
+
+    @Test
+    fun `bulk keeps nested and flat rows in reply order with duplicates and code only failures`() = runBlocking<Unit> {
+        reply(200, """{"success":true,"data":{"responseArray":[
+            {"success":true,"data":{"ip":"1.1.1.1","currency":null}},
+            {"success":false,"ip":"9.9.9.9","error":"rate_limit_exceeded"},
+            {"success":true,"ip":"1.1.1.1","geoLocation":{"city":null}}
+        ]}}""")
+        val response = client.bulk(listOf("9.9.9.9", "1.1.1.1", "1.1.1.1"))
+        val rows = response.data!!.responseArray!!
+        assertEquals(listOf("1.1.1.1", "9.9.9.9", "1.1.1.1"), rows.map { it.data?.ip })
+        assertNull(rows[0].data?.currency)
+        assertFalse(rows[1].success)
+        assertEquals("rate_limit_exceeded", rows[1].message)
+        val canonical = kotlinx.serialization.json.Json.encodeToString(BulkResponse.serializer(), response)
+        assertEquals(response, kotlinx.serialization.json.Json.decodeFromString(BulkResponse.serializer(), canonical))
+    }
+
+    @Test
+    fun `HTTP 200 code only JSON errors survive when CSV or XML was requested`() = runBlocking<Unit> {
+        reply(200, "\uFEFF   " + """{"success":false,"error":"invalid_api_key"}""", "text/plain")
+        assertEquals("invalid_api_key", assertFailsWith<IpWhoApiException> {
+            client.lookup("8.8.8.8", format = "csv")
+        }.message)
+        assertEquals("invalid_api_key", assertFailsWith<IpWhoApiException> {
+            client.me(format = "xml")
+        }.message)
+    }
+
+    @Test
+    fun `bulk API failure preserves the server diagnostic`() = runBlocking<Unit> {
+        reply(200, """{"success":false,"error":"rate_limit_exceeded"}""")
+        val error = assertFailsWith<IpWhoApiException> { client.bulk(listOf("8.8.8.8")) }
+        assertEquals(200, error.statusCode)
+        assertEquals("rate_limit_exceeded", error.message)
+    }
+
+    @Test
+    fun `malformed JSON and echoed secrets stay out of SDK errors`() = runBlocking<Unit> {
+        reply(200, """{"success":$KEY""")
+        val malformed = assertFailsWith<IpWhoApiException> { client.me(format = "xml") }
+        assertEquals(200, malformed.statusCode)
+        assertFalse(KEY in malformed.stackTraceToString())
+        for (statusCode in listOf(200, 401)) {
+            reply(statusCode, """{"success":false,"message":"Rejected Bearer $KEY"}""")
+            val rejected = assertFailsWith<IpWhoApiException> { client.me() }
+            assertEquals("Rejected Bearer [REDACTED]", rejected.message)
+        }
+    }
+
+    @Test
+    fun `JSON content type with a malformed body is not raw CSV`() = runBlocking<Unit> {
+        reply(200, "[broken", "application/problem+json; charset=utf-8")
+        assertFailsWith<IpWhoApiException> { client.lookup("8.8.8.8", format = "csv") }
+    }
+
+    @Test
+    fun `XML is returned verbatim`() = runBlocking<Unit> {
+        val raw = "  <result><ip>8.8.8.8</ip></result>\r\n"
+        reply(200, raw, "application/xml")
+        assertEquals(raw, client.lookup("8.8.8.8", format = "xml").data?.ip)
+    }
+
+    @Test
+    fun `timeout covers a stalled response body`() = runBlocking<Unit> {
+        bodyDelayMillis = 1200
+        val fastClient = IpWhoClient(KEY, baseUrl = url, requestTimeout = Duration.ofMillis(400))
+        assertFailsWith<HttpTimeoutException> { fastClient.me() }
+        assertTrue(received.isCompleted)
+    }
+
+    @Test
+    fun `cancelling an in flight call promptly cancels its coroutine`() = runBlocking<Unit> {
+        bodyDelayMillis = 2000
+        val job = launch { client.me() }
+        withTimeout(5000) { received.await() }
+        withTimeout(750) { job.cancelAndJoin() }
+        assertTrue(job.isCancelled)
     }
 }

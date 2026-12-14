@@ -6,7 +6,12 @@ plugins {
 }
 
 group = "com.lavrox"
-version = "1.0.0"
+version = "2.0.0"
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}
 
 tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
     kotlinOptions.jvmTarget = "17"
@@ -36,7 +41,7 @@ signing {
 mavenPublishing {
     publishToMavenCentral()
     signAllPublications()
-    coordinates("com.lavrox", "ipwho-kotlin", "1.0.0")
+    coordinates(project.group.toString(), "ipwho-kotlin", project.version.toString())
     pom {
         name.set("IPWho Kotlin SDK")
         description.set("Official Kotlin client for the IPWho IP geolocation API.")

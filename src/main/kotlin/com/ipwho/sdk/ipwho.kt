@@ -1,23 +1,29 @@
 package com.ipwho.sdk
 
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.JsonTransformingSerializer
 import java.net.URI
 import java.net.URLEncoder
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import java.net.http.HttpTimeoutException
 import java.time.Duration
 import java.util.concurrent.CompletionException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.time.toKotlinDuration
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Exception
@@ -166,10 +172,12 @@ internal object BulkRowSerializer :
     JsonTransformingSerializer<IpGeoResponse>(IpGeoResponse.serializer()) {
     override fun transformDeserialize(element: JsonElement): JsonElement {
         val row = element as? JsonObject ?: return element
-        if ("data" in row) return row
-        val wrapped = mutableMapOf<String, JsonElement>("data" to row)
-        row["success"]?.let { wrapped["success"] = it }
-        row["message"]?.let { wrapped["message"] = it }
+        val wrapped = (row - "error").toMutableMap()
+        if ("data" !in row) {
+            wrapped.keys.retainAll(setOf("success", "message"))
+            wrapped["data"] = JsonObject(row - setOf("success", "message", "error"))
+        }
+        if (row.isFailure()) row.diagnostic()?.let { wrapped["message"] = JsonPrimitive(it) }
         return JsonObject(wrapped)
     }
 }
@@ -186,6 +194,14 @@ data class BulkResponse(
     @SerialName("success") val success: Boolean,
     @SerialName("data") val data: BulkData? = null
 )
+
+private fun JsonObject.isFailure(): Boolean =
+    (this["success"] as? JsonPrimitive)?.booleanOrNull == false
+
+private fun JsonObject.diagnostic(): String? =
+    listOf("message", "error").firstNotNullOfOrNull { key ->
+        (this[key] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+    }
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Client
@@ -209,7 +225,11 @@ class IpWhoClient(
     private val requestTimeout: Duration = DEFAULT_TIMEOUT
 ) {
     private val apiKey: String = apiKey.trim()
-    private val baseUrl: String = baseUrl.trimEnd('/')
+    private val baseUri = try {
+        URI(baseUrl)
+    } catch (_: java.net.URISyntaxException) {
+        throw IllegalArgumentException("baseUrl must be an HTTP(S) URL without user info or a fragment")
+    }
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -221,11 +241,16 @@ class IpWhoClient(
         // The key is sent in a header. Reject it here, without repeating it,
         // rather than let the HTTP client quote it in an error message.
         require(this.apiKey.all { it in ' '..'~' }) { "apiKey contains characters that are not allowed" }
+        require(
+            (baseUri.scheme.equals("http", ignoreCase = true) || baseUri.scheme.equals("https", ignoreCase = true)) &&
+                baseUri.host != null && baseUri.rawUserInfo == null && baseUri.rawFragment == null
+        ) { "baseUrl must be an HTTP(S) URL without user info or a fragment" }
+        require(!requestTimeout.isZero && !requestTimeout.isNegative) { "requestTimeout must be positive" }
     }
 
     companion object {
         private const val BASE_URL = "https://api.ipwho.org"
-        private const val VERSION = "1.0.0"
+        private const val VERSION = "2.0.0"
         private val DEFAULT_TIMEOUT: Duration = Duration.ofSeconds(30)
 
         fun defaultHttpClient(): HttpClient =
@@ -270,7 +295,7 @@ class IpWhoClient(
      *
      * @param ips List of IPv4/IPv6 addresses.
      * @return BulkResponse with one IpGeoResponse per address. Check each row's
-     *         `success`. A failed row has a `message`, and its `data` holds only the `ip`.
+     *         `success`. A failed row can carry a diagnostic in `message` and its IP in `data.ip`.
      */
     suspend fun bulk(ips: List<String>): BulkResponse {
         require(ips.isNotEmpty()) { "IP list must not be empty" }
@@ -278,15 +303,14 @@ class IpWhoClient(
         val response = get("/bulk/$bulkParam", emptyList())
         throwOnError(response)
 
-        val result = try {
-            json.decodeFromString<BulkResponse>(response.body())
-        } catch (e: Exception) {
-            throw IpWhoApiException("Failed to parse bulk response: ${e.message}", response.statusCode())
-        }
-        if (!result.success) {
-            throw IpWhoApiException("API returned success=false for bulk request", response.statusCode())
-        }
-        return result
+        val result = decodeResponse<BulkResponse>(
+            response, jsonBody(response), "bulk response", "API returned success=false for bulk request"
+        )
+        val rows = result.data?.responseArray ?: return result
+        return result.copy(data = BulkData(rows.map { row ->
+            val message = row.message
+            if (!row.success && message != null && apiKey in message) row.copy(message = redact(message)) else row
+        }))
     }
 
     // ── Internal ───────────────────────────────────────────────────────
@@ -302,20 +326,35 @@ class IpWhoClient(
         val response = get(path, query)
         throwOnError(response)
 
-        // Go by the reply itself: `/me` ignores `format` and always answers in JSON.
-        if (format != "json" && !response.body().trimStart().startsWith("{")) {
+        // `/me` and API failure envelopes can return JSON regardless of the requested format.
+        val body = jsonBody(response)
+        val contentType = response.headers().firstValue("Content-Type").orElse("")
+            .substringBefore(';').trim().lowercase()
+        if (format != "json" && !body.startsWith("{") && contentType != "application/json" &&
+            !contentType.endsWith("+json")
+        ) {
             return IpGeoResponse(success = true, data = GeoData(ip = response.body()))
         }
 
-        val wrapper = try {
-            json.decodeFromString<IpGeoResponse>(response.body())
-        } catch (e: Exception) {
-            throw IpWhoApiException("Failed to parse response: ${e.message}", response.statusCode())
+        return decodeResponse(response, body, "response", "API returned success=false")
+    }
+
+    private fun jsonBody(response: HttpResponse<String>): String =
+        response.body().trimStart().removePrefix("\uFEFF").trimStart()
+
+    private inline fun <reified T> decodeResponse(
+        response: HttpResponse<String>, body: String, description: String, failureMessage: String
+    ): T {
+        try {
+            val element = json.parseToJsonElement(body)
+            if (element is JsonObject && element.isFailure()) {
+                throw IpWhoApiException(redact(element.diagnostic() ?: failureMessage), response.statusCode())
+            }
+            return json.decodeFromJsonElement(element)
+        } catch (_: SerializationException) {
+            // Parser errors can quote the response, including echoed credentials.
+            throw IpWhoApiException("Failed to parse $description", response.statusCode())
         }
-        if (!wrapper.success) {
-            throw IpWhoApiException(wrapper.message ?: "API returned success=false", response.statusCode())
-        }
-        return wrapper
     }
 
     private fun encode(value: String): String =
@@ -323,10 +362,11 @@ class IpWhoClient(
 
     /** Sends one GET request. The API key goes in a header, not in the URL. */
     private suspend fun get(path: String, query: List<Pair<String, String>>): HttpResponse<String> {
-        val queryString =
-            if (query.isEmpty()) ""
-            else query.joinToString("&", prefix = "?") { (name, value) -> "$name=${encode(value)}" }
-        val request = HttpRequest.newBuilder(URI.create(baseUrl + path + queryString))
+        val parameters = query.joinToString("&") { (name, value) -> "$name=${encode(value)}" }
+        val queryString = listOfNotNull(baseUri.rawQuery, parameters).filter { it.isNotEmpty() }.joinToString("&")
+        val target = "${baseUri.scheme}://${baseUri.rawAuthority}${baseUri.rawPath.trimEnd('/')}$path"
+        val requestUri = URI.create(if (queryString.isEmpty()) target else "$target?$queryString")
+        val request = HttpRequest.newBuilder(requestUri)
             .timeout(requestTimeout)
             .header("Accept", "application/json")
             .header("Authorization", "Bearer $apiKey")
@@ -334,7 +374,13 @@ class IpWhoClient(
             .GET()
             .build()
 
-        return suspendCancellableCoroutine { continuation ->
+        // The JDK request timeout can stop at the headers. Keep the deadline until the body completes.
+        return withTimeoutOrNull(requestTimeout.toKotlinDuration()) { send(request) }
+            ?: throw HttpTimeoutException("Request timed out")
+    }
+
+    private suspend fun send(request: HttpRequest): HttpResponse<String> =
+        suspendCancellableCoroutine { continuation ->
             val pending = client.sendAsync(request, HttpResponse.BodyHandlers.ofString())
             continuation.invokeOnCancellation { pending.cancel(true) }
             pending.whenComplete { response, error ->
@@ -346,26 +392,23 @@ class IpWhoClient(
                 }
             }
         }
-    }
+
+    private fun redact(message: String): String = message.replace(apiKey, "[REDACTED]")
 
     private fun throwOnError(response: HttpResponse<String>) {
         val status = response.statusCode()
         if (status in 200..299) return
         val body = try {
-            json.parseToJsonElement(response.body()) as? JsonObject
-        } catch (_: Exception) {
+            json.parseToJsonElement(jsonBody(response)) as? JsonObject
+        } catch (_: SerializationException) {
             null
-        }
-        // Auth errors carry a code in `error` and no `message`.
-        val message = listOf("message", "error").firstNotNullOfOrNull { key ->
-            (body?.get(key) as? JsonPrimitive)?.contentOrNull
         }
         val fallback = when (status) {
             429 -> "Rate limit exceeded"
             404 -> "IP not found"
             else -> "Request failed: HTTP $status"
         }
-        throw IpWhoApiException(message ?: fallback, status)
+        throw IpWhoApiException(redact(body?.diagnostic() ?: fallback), status)
     }
 }
 
