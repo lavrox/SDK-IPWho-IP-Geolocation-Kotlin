@@ -16,22 +16,29 @@ Open a free [Lavrox](https://lavrox.com) account to get an API key for [IPWho](h
 ## Installation
 
 ```kotlin
-implementation("com.lavrox:ipwho-kotlin:1.0.0")
+implementation("com.lavrox:ipwho-kotlin:2.0.0")
 ```
 
-JDK 17+, Ktor, kotlinx.serialization, coroutines. Apply `kotlin("plugin.serialization")`. Package: `com.ipwho.sdk`.
+Use JDK 17 or newer and Kotlin/JVM 1.9.24 or newer (the release compiler and standard library version). The SDK uses the JDK's `HttpClient`, kotlinx.serialization JSON, and kotlinx.coroutines. Import the SDK from `com.ipwho.sdk`. Apply the serialization compiler plugin to your own project if you define your own `@Serializable` types.
 
 ## Quick Start
 
 ```kotlin
-val client = IpWhoClient(System.getenv("IPWHO_API_KEY"))
+import com.ipwho.sdk.IpWhoClient
+import kotlinx.coroutines.runBlocking
 
-val resp = client.lookup("8.8.8.8")                    // GET /ip/{ip}
-val me = client.me()                                   // GET /me
-val bulk = client.bulk(listOf("8.8.8.8", "1.1.1.1"))   // BulkResponse
+fun main() = runBlocking {
+    val client = IpWhoClient(requireNotNull(System.getenv("IPWHO_API_KEY")))
+
+    val resp = client.lookup("8.8.8.8")
+    val me = client.me()
+    val bulk = client.bulk(listOf("8.8.8.8", "1.1.1.1"))
+    println(listOf(resp.data?.ip, me.data?.ip, bulk.data?.responseArray?.size))
+}
+
 ```
 
-All public methods are `suspend`.
+The lookup methods `lookup`, `me`, and `bulk` are `suspend`.
 
 ```
 IpGeoResponse
@@ -48,7 +55,9 @@ IpGeoResponse
     └── userAgent
 ```
 
-Bulk: `BulkResponse.data.responseArray: List<IpGeoResponse>?`.
+Read bulk results through `bulk.data?.responseArray`. Flat and nested rows preserve the server's order and duplicates. Check each row's `success`. A failed row can have an IP in `data.ip` and a diagnostic in `message`. When the server supplies only an error code, the SDK uses that code as the message.
+
+The client sends your API key in the `Authorization` header, so it isn't part of the request URL.
 
 ## Reading the full response (8.8.8.8)
 
@@ -105,20 +114,35 @@ println(data?.userAgent?.browser?.name)
 println(client.me().data?.ip)
 
 val bulk = client.bulk(listOf("8.8.8.8", "1.1.1.1"))
-println(bulk.data?.responseArray?.size)
+for (row in bulk.data?.responseArray.orEmpty()) {
+    println("${row.data?.ip} ${if (row.success) row.data?.geoLocation?.country else row.message}")
+}
 ```
 
-`lookup` / `me` take `format` (`json`/`xml`/`csv`) and optional `fields`.
+`lookup` / `me` take `format` (`json`/`xml`/`csv`) and optional `fields`. For a successful XML or CSV reply, `data.ip` holds the raw response text. A JSON reply is decoded normally even when XML or CSV was requested. Omitted `data.ip` in a JSON field-filtered reply defaults to an empty string.
 
 ## API Reference
 
-### `IpWhoClient(apiKey, client = defaultHttpClient())`
+### `IpWhoClient(apiKey, client = defaultHttpClient(), baseUrl, requestTimeout)`
 
-Query `apiKey`. Host `https://api.ipwho.org`.
+The SDK sends the key as `Authorization: Bearer`. `client` is a `java.net.http.HttpClient`. The default client disables redirects and has a 30-second connect timeout. `baseUrl` defaults to `https://api.ipwho.org`. Gateway path prefixes and existing routing queries are preserved. `requestTimeout` defaults to 30 seconds and covers the response body.
+
+```kotlin
+import com.ipwho.sdk.IpWhoClient
+import java.net.http.HttpClient
+import java.time.Duration
+
+fun gatewayClient(apiKey: String) = IpWhoClient(
+    apiKey = apiKey,
+    client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build(),
+    baseUrl = "https://gateway.example/ipwho/v1?tenant=example",
+    requestTimeout = Duration.ofSeconds(10)
+)
+```
 
 ### Errors
 
-`IpWhoApiException(message, statusCode)` including HTTP 429.
+`IpWhoApiException(message, statusCode)` for API errors, including HTTP 429. A JSON failure envelope also throws `IpWhoApiException` on HTTP 200. Connection failures and timeouts throw `java.io.IOException` (including `java.net.http.HttpTimeoutException`). Cancelling the calling coroutine cancels the HTTP future.
 
 ## Type Definitions
 
@@ -146,18 +170,30 @@ Also `Timezone`, `Flag`, `Currency` (`namePlural`), `Connection` (`asnNumber`, `
 ## Troubleshooting
 
 - Key: [ipwho.org](https://www.ipwho.org).
-- HTTP 403: keep the default Ktor client headers.
+- HTTP 403: your key or plan doesn't allow the request, or it was blocked before reaching the API because of its `User-Agent`. The SDK sends `ipwho-kotlin-sdk/2.0.0`.
 - Null nested objects on some IPs.
 
 ## Testing
 
 ```bash
-IPWHO_API_KEY=your_key ./gradlew run
+./gradlew test
 ```
 
-The live check is `examples/test_ipwho.kt`.
+These tests need no API key: they run against a local stand-in server. `examples/test_ipwho.kt` is a live check, which uses lookups from your quota.
 
 ## Changelog
+
+### v2.0.0
+
+- Decodes flat bulk rows, handles partial failures, and supports raw CSV and XML with JSON fallback.
+- Uses the JDK HTTP client and sends the key in the authorization header.
+
+#### Migrating from 1.0.0
+
+- Recompile all modules that construct `IpWhoClient` or call `IpWhoClient.defaultHttpClient()`. One-argument Kotlin source still compiles. Its previously compiled constructor call uses a Ktor-based JVM signature.
+- Replace an injected Ktor client with `java.net.http.HttpClient` and configure its proxy, HTTP version, or connect timeout through the JDK builder. Review redirect settings before enabling them on a client that carries credentials. Declare Ktor separately if your application still uses it.
+- Update Ktor-specific exception handling to catch `IOException` for transport failures. Keep using `IpWhoApiException` for API failures.
+- Configure custom gateways to accept and forward the bearer header. Remove dependencies on the old `apiKey` query parameter.
 
 ### v1.0.0
 

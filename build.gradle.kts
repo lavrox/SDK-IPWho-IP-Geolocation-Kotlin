@@ -6,7 +6,12 @@ plugins {
 }
 
 group = "com.lavrox"
-version = "1.0.0"
+version = "2.0.0"
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}
 
 tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
     kotlinOptions.jvmTarget = "17"
@@ -17,12 +22,16 @@ repositories {
 }
 
 dependencies {
-    api("io.ktor:ktor-client-core:2.3.12")
-    api("io.ktor:ktor-client-cio:2.3.12")
-    api("io.ktor:ktor-client-content-negotiation:2.3.12")
-    api("io.ktor:ktor-serialization-kotlinx-json:2.3.12")
     api("org.jetbrains.kotlinx:kotlinx-serialization-json:1.6.3")
     api("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1")
+
+    testImplementation(kotlin("test"))
+    testImplementation("org.junit.jupiter:junit-jupiter:5.10.2")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+}
+
+tasks.test {
+    useJUnitPlatform()
 }
 
 signing {
@@ -32,7 +41,7 @@ signing {
 mavenPublishing {
     publishToMavenCentral()
     signAllPublications()
-    coordinates("com.lavrox", "ipwho-kotlin", "1.0.0")
+    coordinates(project.group.toString(), "ipwho-kotlin", project.version.toString())
     pom {
         name.set("IPWho Kotlin SDK")
         description.set("Official Kotlin client for the IPWho IP geolocation API.")
