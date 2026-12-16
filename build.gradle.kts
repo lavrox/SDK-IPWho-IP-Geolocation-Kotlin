@@ -44,7 +44,7 @@ mavenPublishing {
     coordinates(project.group.toString(), "ipwho-kotlin", project.version.toString())
     pom {
         name.set("IPWho Kotlin SDK")
-        description.set("Official Kotlin client for the IPWho IP geolocation API.")
+        description.set("Official Kotlin SDK for the IPWho API: IP geolocation with ASN, timezone and currency data, plus bulk lookup.")
         inceptionYear.set("2026")
         url.set("https://github.com/lavrox/SDK-IPWho-IP-Geolocation-Kotlin")
         licenses {
